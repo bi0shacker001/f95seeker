@@ -2,12 +2,11 @@ name: Build and release Android APK
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [develop, unstable, testing, stable]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   android:
@@ -52,15 +51,53 @@ jobs:
           F95SEEKER_KEY_ALIAS: f95seeker
           F95SEEKER_KEY_PASSWORD: ${{ secrets.F95SEEKER_KEY_PASSWORD }}
 
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          apksigner="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)"
+          test -x "$apksigner"
+          "$apksigner" verify --verbose build/app/outputs/flutter-apk/app-release.apk
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: f95seeker-apk
           path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
 
-      - name: Attach APK to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  publish:
+    needs: android
+    if: github.server_url == 'https://github.com' && github.event_name == 'push' && (github.ref_name == 'unstable' || github.ref_name == 'testing' || github.ref_name == 'stable')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          files: build/app/outputs/flutter-apk/app-release.apk
-          generate_release_notes: true
+          name: f95seeker-apk
+          path: dist
+      - name: Publish immutable channel release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_SERVER_URL" = https://github.com
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git ls-remote origin "refs/heads/$GITHUB_REF_NAME" | cut -f1)" = "$GITHUB_SHA"
+          version="$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' pubspec.yaml)"
+          test -n "$version"
+          tag="v$version"
+          options=()
+          case "$GITHUB_REF_NAME" in
+            unstable|testing) tag="$tag-$GITHUB_REF_NAME"; options+=(--prerelease) ;;
+            stable) ;;
+            *) exit 1 ;;
+          esac
+          test -z "$(git ls-remote origin "refs/tags/$tag")"
+          cd dist
+          test -s app-release.apk
+          sha256sum app-release.apk > SHA256SUMS
+          gh release create "$tag" app-release.apk SHA256SUMS --target "$GITHUB_SHA" --title "$tag" --notes "Qualified Android build from $GITHUB_REF_NAME at $GITHUB_SHA." "${options[@]}"
+          test "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" = "$GITHUB_SHA"
